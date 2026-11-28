@@ -1,6 +1,8 @@
-# v0.1.15
+# v0.1.16
 
-适配 CPR v3.49.0，支持 **CPR >=3.49.0、<3.50.0**。SDK 和打包 CLI 固定到官方提交 `4ee9abf9d2f5889b34202ade7597ff8cd5c2de22`，继续使用 RPC v7、management v2、maintenance v1。
+宿主版本范围放宽为 **CPR >=3.49.0、<4.0.0**，CPR 3.x 小版本升级后不再每次提示版本风险。SDK 和打包 CLI 仍固定官方 v3.49.0 提交 `4ee9abf9d2f5889b34202ade7597ff8cd5c2de22`，继续使用 RPC v7、management v2、maintenance v1。宿主仍会校验这些合同版本，不支持时提示风险或拒绝加载。
+
+对照 CPR v3.57.2 源码：宿主兼容声明中清单 v2、RPC v7、management v2、maintenance v1 均未变化，插件用到的 SDK 接口没有改动，接口弃用清单为空。页面主题桥这类不升合同版本的约定变化不会触发宿主提示。
 
 通过原插件更新或版本切换升级，沿用现有设置、关联与私有状态。不要卸载重装；旧 CPR 请使用先前兼容版本。业务逻辑、状态 Schema 和页面不变，保留 `cp` 主题命名空间声明。
 
@@ -8,6 +10,6 @@
 
 提供 Linux ARM64、x86_64 安装包及 SHA-256 校验文件，glibc 基线 2.31。
 
-验证：Rust 1.99.1/macOS ARM64 的 fmt、严格 Clippy、19 项逻辑测试通过；Node 24/pnpm 12.6.0 的冻结锁文件安装、前端 lint、测试、类型检查与构建通过。两个 Linux 架构完成交叉编译，使用官方 v3.49.0 CLI 打包并校验清单、ELF 架构及文件摘要。
+验证：Rust 1.99.1/macOS ARM64 的 fmt、严格 Clippy、19 项逻辑测试通过，其中清单测试覆盖新版本范围（3.49.0、3.57.2、3.99.0 放行，4.0.0 与预发行版拒绝）。前端未改动，本版尚未重新执行前端检查；两个 Linux 架构的交叉编译与打包在发布前完成后补记。
 
-完整 CPR v3.49.0 宿主安装、旧版升级状态保留和 Linux 二进制运行尚未验证。请在隔离环境按 [宿主测试清单](https://github.com/Ming-321/CPR-key-reset-follow/blob/main/docs/local-release.md#用户宿主测试清单) 确认。
+v3.49.0 之后宿主上的安装、旧版升级状态保留和 Linux 二进制运行尚未验证。请在隔离环境按 [宿主测试清单](https://github.com/Ming-321/CPR-key-reset-follow/blob/main/docs/local-release.md#用户宿主测试清单) 确认。

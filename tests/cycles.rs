@@ -52,15 +52,20 @@ fn exact_window_identity_is_required() {
 fn manifest_matches_target_contract() {
     let manifest =
         gateway_plugin_sdk::Manifest::from_author_slice(include_bytes!("../plugin.json")).unwrap();
+    // 下限是固定 SDK 的宿主版本，上限是下一个主版本；宿主另行校验清单、RPC 与能力合同版本，
+    // 不再逐个小版本收紧，避免宿主每次升级都要求管理员确认风险
     for (host, allowed) in [
         ("3.18.3", false),
         ("3.34.0", false),
         ("3.48.0", false),
-        ("3.49.0", true),
-        ("3.49.1", true),
-        ("3.49.9", true),
         ("3.49.0-beta.1", false),
-        ("3.50.0", false),
+        ("3.49.0", true),
+        ("3.49.9", true),
+        ("3.50.0", true),
+        ("3.57.2", true),
+        ("3.99.0", true),
+        ("3.58.0-beta.1", false),
+        ("4.0.0-beta.1", false),
         ("4.0.0", false),
     ] {
         assert_eq!(
