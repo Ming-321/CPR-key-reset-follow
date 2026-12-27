@@ -10,6 +10,24 @@ pub struct Engine<'a, H> {
     pub state: State,
     pub version: Option<u64>,
 }
+impl Link {
+    fn schedule(&mut self, sample: &Sample, reason: &str) {
+        if cycle::floating(sample) {
+            // 未使用时结束时间会持续后移。只有已确认的换周需要在固定后对齐。
+            self.baseline = sample.clone();
+            self.phase = Phase::Settling {
+                candidate: None,
+                reason: Some(reason.into()),
+            };
+        } else {
+            self.pending = Some(Pending::Queued {
+                sample: sample.clone(),
+                reason: reason.into(),
+            });
+        }
+        self.retry_at = 0;
+    }
+}
 impl<'a, H: Host> Engine<'a, H> {
     pub async fn load(host: &'a H) -> Result<Self, PluginFault> {
         let (state, version) = host.load().await?;
@@ -34,7 +52,9 @@ impl<'a, H: Host> Engine<'a, H> {
         if self.state.links.contains_key(key) {
             return Err(fault("该 Key 已有关联"));
         }
-        self.host.budget(key).await?;
+        if self.host.window(key).await?.explicit {
+            return Err(fault("该 Key 的周窗口已由其他操作控制"));
+        }
         let baseline = self.fresh(account).await?;
         let phase = if cycle::floating(&baseline) {
             Phase::default()
@@ -127,13 +147,13 @@ impl<'a, H: Host> Engine<'a, H> {
             .values_mut()
             .filter(|l| l.account_id == account_id && !l.paused && l.pending.is_none())
         {
-            if let Phase::Settling { candidate } = &mut link.phase {
+            if sample.observed <= link.baseline.observed {
+                continue;
+            }
+            if let Phase::Settling { candidate, reason } = &mut link.phase {
                 // 下一个完整周周期已越过上次结束时间，可独立处理正常换周。
                 if cycle::classify(&link.baseline, &sample) == Decision::Normal {
-                    link.pending = Some(Pending::Ready {
-                        sample: sample.clone(),
-                        reason: "正常换周".into(),
-                    });
+                    link.schedule(&sample, "正常换周");
                     continue;
                 }
                 if cycle::floating(&sample) {
@@ -143,8 +163,12 @@ impl<'a, H: Host> Engine<'a, H> {
                     let stable = sample.observed - first.observed >= cycle::SETTLE_INTERVAL
                         && reset_shift.abs() <= 1_000;
                     if stable {
-                        link.baseline = sample.clone();
-                        link.phase = Phase::Tracking;
+                        if let Some(reason) = reason.clone() {
+                            link.schedule(&sample, &reason);
+                        } else {
+                            link.baseline = sample.clone();
+                            link.phase = Phase::Tracking;
+                        }
                     } else if reset_shift.abs() > 1_000 {
                         *candidate = Some(sample.clone());
                     }
@@ -159,15 +183,14 @@ impl<'a, H: Host> Engine<'a, H> {
                 Decision::Normal | Decision::Early
                     if decision == Decision::Normal || self.state.early_auto =>
                 {
-                    link.pending = Some(Pending::Ready {
-                        sample: sample.clone(),
-                        reason: if decision == Decision::Normal {
+                    link.schedule(
+                        &sample,
+                        if decision == Decision::Normal {
                             "正常换周"
                         } else {
                             "提前重置"
-                        }
-                        .into(),
-                    });
+                        },
+                    );
                 }
                 Decision::Early | Decision::Unexplained => {
                     link.pending = Some(Pending::Confirm {
@@ -180,78 +203,6 @@ impl<'a, H: Host> Engine<'a, H> {
         }
         self.save().await?;
         self.drain(now).await
-    }
-    pub async fn drain(&mut self, now: i64) -> Result<(), PluginFault> {
-        let keys: Vec<_> = self
-            .state
-            .links
-            .iter()
-            .filter(|(_, l)| {
-                !l.paused && l.retry_at <= now && matches!(l.pending, Some(Pending::Ready { .. }))
-            })
-            .take(8)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in keys {
-            self.execute(&key, now).await?;
-        }
-        Ok(())
-    }
-    pub async fn execute(&mut self, key: &str, now: i64) -> Result<(), PluginFault> {
-        let Some(Pending::Ready { sample, reason }) =
-            self.state.links.get(key).and_then(|l| l.pending.clone())
-        else {
-            return Ok(());
-        };
-        // 停机或预算读取失败后，不能用过期的排队样本补做旧周期清零。
-        if i128::from(now) - i128::from(sample.observed) > 300_000 {
-            let link = self.state.links.get_mut(key).unwrap();
-            link.pending = None;
-            link.event(now, "排队样本已过期，等待重新检查当前周期");
-            self.state
-                .accounts
-                .entry(link.account_id.clone())
-                .or_default()
-                .next_check = now;
-            return self.save().await;
-        }
-        let before = match self.host.budget(key).await {
-            Ok(b) => b,
-            Err(_) => {
-                self.state.links.get_mut(key).unwrap().retry_at = now + 300_000;
-                self.state
-                    .links
-                    .get_mut(key)
-                    .unwrap()
-                    .event(now, "读取预算失败，尚未调用清零");
-                return self.save().await;
-            }
-        };
-        // 未完成意图就是未知结果，重启无需猜测调用是否曾发送。
-        self.state.links.get_mut(key).unwrap().pending = Some(Pending::Unknown {
-            sample: sample.clone(),
-            reason: reason.clone(),
-            before,
-            error: None,
-        });
-        self.save().await?;
-        let result = self.host.reset(key).await;
-        let link = self.state.links.get_mut(key).unwrap();
-        match result {
-            Ok(()) => {
-                link.baseline = sample;
-                link.phase = Phase::default();
-                link.pending = None;
-                link.event(now, reason);
-            }
-            Err(e) => {
-                if let Some(Pending::Unknown { error, .. }) = &mut link.pending {
-                    *error = Some(format!("{:?}", e.code));
-                }
-                link.event(now, "结果未知，已停止自动重试");
-            }
-        }
-        self.save().await
     }
     pub async fn action(
         &mut self,
@@ -266,6 +217,12 @@ impl<'a, H: Host> Engine<'a, H> {
             .get(key)
             .cloned()
             .ok_or_else(|| fault("关联不存在，请刷新页面"))?;
+        if matches!(link.pending, Some(Pending::Window { .. })) {
+            if action == "recover" {
+                return self.execute(key, now).await;
+            }
+            return Err(fault("请先恢复周窗口并确认已交还 CPR"));
+        }
         match action {
             "pause" => {
                 self.state.links.get_mut(key).unwrap().paused = true;
@@ -292,6 +249,7 @@ impl<'a, H: Host> Engine<'a, H> {
                     Phase::Tracking
                 };
                 l.pending = None;
+                l.retry_at = 0;
                 l.paused = false;
                 l.event(now, "保留现有用量并重新建立基线");
             }
@@ -313,17 +271,35 @@ impl<'a, H: Host> Engine<'a, H> {
                 {
                     return Err(fault("上游周期已变化，请先跳过并重新建立基线"));
                 }
-                self.state.links.get_mut(key).unwrap().pending = Some(Pending::Ready {
-                    sample: fresh,
-                    reason: if action == "retry" {
-                        "人工再次清零"
-                    } else {
-                        "手动确认"
+                if fresh.observed <= link.baseline.observed || fresh.observed < expected.observed {
+                    return Err(fault("账号样本过旧，请稍后重新检查"));
+                }
+                if action == "retry" {
+                    // 仅保留旧版结果未知时由用户明确确认的手动清零，不转成自动对齐。
+                    if self.host.window(key).await?.explicit {
+                        return Err(fault("该 Key 的周窗口已由其他操作控制"));
                     }
-                    .into(),
-                });
-                self.save().await?;
-                return self.execute(key, now).await;
+                    let before = self.host.budget(key).await?;
+                    self.state.links.get_mut(key).unwrap().pending = Some(Pending::Unknown {
+                        sample: fresh.clone(),
+                        reason: "人工再次清零".into(),
+                        before,
+                        error: None,
+                    });
+                    self.save().await?;
+                    self.host.reset(key).await?;
+                    let l = self.state.links.get_mut(key).unwrap();
+                    l.pending = None;
+                    l.baseline = fresh;
+                    l.phase = Phase::default();
+                    l.event(now, "人工再次清零");
+                } else {
+                    let l = self.state.links.get_mut(key).unwrap();
+                    l.pending = None;
+                    l.schedule(&fresh, "手动确认");
+                    self.save().await?;
+                    return self.execute(key, now).await;
+                }
             }
             _ => return Err(fault("无效操作或缺少删除确认")),
         }

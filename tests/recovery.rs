@@ -2,7 +2,7 @@ use gateway_plugin_sdk::{
     PluginFault,
     call::{
         data::{QuotaFacts, QuotaWindowFacts},
-        key_budgets::KeyBudget,
+        key_budgets::{KeyBudget, KeyBudgetWindow, SetKeyBudgetWindowRequest, WindowPeriod},
     },
 };
 use key_reset_follow::{
@@ -16,17 +16,22 @@ use std::{collections::BTreeMap, sync::Mutex};
 struct Storage {
     state: State,
     version: u64,
-    resets: Vec<String>,
+    alignments: Vec<String>,
+    windows: BTreeMap<String, KeyBudgetWindow>,
+    last: BTreeMap<String, SetKeyBudgetWindowRequest>,
+    writes: Vec<SetKeyBudgetWindowRequest>,
+    charges: Vec<(i64, u32)>,
+    lose_release: bool,
+    history_missing: bool,
     refreshes: usize,
     time: i64,
     reset_at: i64,
     fail_save_at: Option<u64>,
     lost_response: Option<String>,
-    hang_reset: bool,
+    hang_set: bool,
     missing_window: bool,
     changed_window: bool,
     fail_budget: Option<String>,
-    weekly_used: BTreeMap<String, String>,
     used_percent: f64,
 }
 struct Fake(Mutex<Storage>);
@@ -51,7 +56,7 @@ impl Host for Fake {
             return Err(fault("injected state failure"));
         }
         s.version += 1;
-        s.state = state.clone();
+        s.state = serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
         Ok(s.version)
     }
     async fn refresh(&self, account: &str) -> Result<QuotaFacts, PluginFault> {
@@ -82,36 +87,74 @@ impl Host for Fake {
         if self.0.lock().unwrap().fail_budget.as_deref() == Some(key) {
             return Err(fault("budget unavailable"));
         }
+        let w = self.window(key).await?;
         Ok(KeyBudget {
             client_key_id: key.into(),
             daily_limit_usd: "0".into(),
             weekly_limit_usd: "60".into(),
             daily_used_usd: "0".into(),
-            weekly_used_usd: self
-                .0
-                .lock()
-                .unwrap()
-                .weekly_used
-                .get(key)
-                .cloned()
-                .unwrap_or_else(|| "12".into()),
+            weekly_used_usd: w.used_usd,
             daily_resets_at_ms: None,
-            weekly_resets_at_ms: Some(WEEK),
+            weekly_resets_at_ms: w.ends_at_us.map(|t| t / 1000),
         })
     }
-    async fn reset(&self, key: &str) -> Result<(), PluginFault> {
-        let hang = self.0.lock().unwrap().hang_reset;
-        if hang {
+    async fn reset(&self, _: &str) -> Result<(), PluginFault> {
+        panic!("自动对齐不得调用清零")
+    }
+    async fn window(&self, key: &str) -> Result<KeyBudgetWindow, PluginFault> {
+        let s = self.0.lock().unwrap();
+        if s.fail_budget.as_deref() == Some(key) {
+            return Err(fault("unavailable"));
+        }
+        Ok(s.windows.get(key).cloned().unwrap_or(KeyBudgetWindow {
+            revision: 0,
+            explicit: false,
+            starts_at_us: None,
+            ends_at_us: None,
+            used_usd: "12".into(),
+        }))
+    }
+    async fn write_window(&self, r: SetKeyBudgetWindowRequest) -> Result<u64, PluginFault> {
+        assert_eq!(r.period, WindowPeriod::Weekly);
+        let key = r.client_key_id.clone();
+        let mut w = self.window(&key).await?;
+        if self.0.lock().unwrap().hang_set {
             std::future::pending::<()>().await;
         }
         let mut s = self.0.lock().unwrap();
-        s.resets.push(key.into());
-        s.weekly_used.insert(key.into(), "0".into());
-        if s.lost_response.as_deref() == Some(key) {
-            Err(fault("response lost after commit"))
-        } else {
-            Ok(())
+        if w.revision == r.expected_revision + 1 && s.last.get(&key) == Some(&r) {
+            return Ok(w.revision);
         }
+        if w.revision != r.expected_revision || (s.history_missing && r.window.is_some()) {
+            return Err(PluginFault::new(
+                gateway_plugin_sdk::ErrorCode::Conflict,
+                "conflict",
+            ));
+        }
+        w.revision += 1;
+        w.explicit = r.window.is_some();
+        if let Some(bounds) = r.window {
+            w.starts_at_us = Some(bounds.starts_at_us);
+            w.ends_at_us = Some(bounds.ends_at_us);
+            w.used_usd = s
+                .charges
+                .iter()
+                .filter(|(t, _)| (bounds.starts_at_us..bounds.ends_at_us).contains(t))
+                .map(|(_, v)| v)
+                .sum::<u32>()
+                .to_string();
+            s.alignments.push(key.clone());
+        }
+        s.writes.push(r.clone());
+        s.last.insert(key.clone(), r);
+        s.windows.insert(key.clone(), w.clone());
+        if s.lost_response.as_ref() == Some(&key) && s.lose_release != w.explicit {
+            return Err(PluginFault::new(
+                gateway_plugin_sdk::ErrorCode::Uncertain,
+                "lost",
+            ));
+        }
+        Ok(w.revision)
     }
 }
 async fn setup(h: &Fake) {
@@ -121,55 +164,52 @@ async fn setup(h: &Fake) {
 }
 fn next(h: &Fake) {
     let mut s = h.0.lock().unwrap();
-    s.time = WEEK + 1000;
+    s.time = WEEK + 200000;
     s.reset_at = WEEK * 2;
 }
 #[tokio::test]
 async fn shared_refresh_and_partial_unknown_do_not_repeat_success() {
     let h = Fake::new();
     setup(&h).await;
-    assert!(h.0.lock().unwrap().resets.is_empty());
+    assert!(h.0.lock().unwrap().alignments.is_empty());
     next(&h);
     h.0.lock().unwrap().lost_response = Some("key-b".into());
     let before = h.0.lock().unwrap().refreshes;
     Engine::load(&h)
         .await
         .unwrap()
-        .check("account-a", WEEK + 1000)
+        .check("account-a", WEEK + 200000)
         .await
         .unwrap();
     assert_eq!(h.0.lock().unwrap().refreshes, before + 1);
-    assert_eq!(h.0.lock().unwrap().resets, vec!["key-a", "key-b"]);
+    assert_eq!(h.0.lock().unwrap().alignments, vec!["key-a", "key-b"]);
     Engine::load(&h)
         .await
         .unwrap()
-        .drain(WEEK + 2000)
+        .drain(WEEK + 240000)
         .await
         .unwrap();
     Engine::load(&h)
         .await
         .unwrap()
-        .check("account-a", WEEK + 2000)
+        .check("account-a", WEEK + 240000)
         .await
         .unwrap();
-    assert_eq!(h.0.lock().unwrap().resets.len(), 2);
-    assert!(matches!(
-        h.0.lock().unwrap().state.links["key-b"].pending,
-        Some(Pending::Unknown { .. })
-    ));
+    assert_eq!(h.0.lock().unwrap().alignments.len(), 2);
+    assert!(h.0.lock().unwrap().state.links["key-b"].pending.is_none());
 }
 #[tokio::test]
-async fn completion_write_failure_cannot_repeat_reset() {
+async fn failure_saving_release_intent_recovers_with_same_revision() {
     let h = Fake::new();
     setup(&h).await;
     next(&h);
-    // check 保存待处理、保存意图后，故障发生于完成落盘。
+    // check 保存待处理、保存意图后，故障发生于交还意图落盘。
     h.0.lock().unwrap().fail_save_at = Some(5);
     assert!(
         Engine::load(&h)
             .await
             .unwrap()
-            .check("account-a", WEEK + 1000)
+            .check("account-a", WEEK + 200000)
             .await
             .is_err()
     );
@@ -177,17 +217,14 @@ async fn completion_write_failure_cannot_repeat_reset() {
     Engine::load(&h)
         .await
         .unwrap()
-        .drain(WEEK + 2000)
+        .drain(WEEK + 240000)
         .await
         .unwrap();
-    assert_eq!(h.0.lock().unwrap().resets, vec!["key-a", "key-b"]);
-    assert!(matches!(
-        h.0.lock().unwrap().state.links["key-a"].pending,
-        Some(Pending::Unknown { .. })
-    ));
+    assert_eq!(h.0.lock().unwrap().alignments, vec!["key-a", "key-b"]);
+    assert!(h.0.lock().unwrap().state.links["key-a"].pending.is_none());
 }
 #[tokio::test]
-async fn failed_intent_write_does_not_call_reset() {
+async fn failed_intent_write_does_not_set_window() {
     let h = Fake::new();
     setup(&h).await;
     next(&h);
@@ -196,11 +233,11 @@ async fn failed_intent_write_does_not_call_reset() {
         Engine::load(&h)
             .await
             .unwrap()
-            .check("account-a", WEEK + 1000)
+            .check("account-a", WEEK + 200000)
             .await
             .is_err()
     );
-    assert!(h.0.lock().unwrap().resets.is_empty());
+    assert!(h.0.lock().unwrap().alignments.is_empty());
 }
 #[tokio::test]
 async fn early_switch_and_manual_skip_preserve_usage() {
@@ -218,7 +255,7 @@ async fn early_switch_and_manual_skip_preserve_usage() {
         .check("account-a", 2000000)
         .await
         .unwrap();
-    assert!(h.0.lock().unwrap().resets.is_empty());
+    assert!(h.0.lock().unwrap().alignments.is_empty());
     assert!(matches!(
         h.0.lock().unwrap().state.links["key-a"].pending,
         Some(Pending::Confirm { .. })
@@ -229,14 +266,14 @@ async fn early_switch_and_manual_skip_preserve_usage() {
         .action("key-a", "skip", false, 2000000)
         .await
         .unwrap();
-    assert!(h.0.lock().unwrap().resets.is_empty());
+    assert!(h.0.lock().unwrap().alignments.is_empty());
     assert_eq!(
         h.0.lock().unwrap().state.links["key-a"].baseline.reset,
         WEEK + 1500000
     );
 }
 #[tokio::test]
-async fn concurrent_stale_state_cannot_claim_reset() {
+async fn concurrent_stale_state_cannot_claim_window() {
     let h = Fake::new();
     setup(&h).await;
     next(&h);
@@ -244,41 +281,38 @@ async fn concurrent_stale_state_cannot_claim_reset() {
     Engine::load(&h)
         .await
         .unwrap()
-        .check("account-a", WEEK + 1000)
+        .check("account-a", WEEK + 200000)
         .await
         .unwrap();
-    assert!(old.check("account-a", WEEK + 1000).await.is_err());
-    assert_eq!(h.0.lock().unwrap().resets.len(), 2);
+    assert!(old.check("account-a", WEEK + 200000).await.is_err());
+    assert_eq!(h.0.lock().unwrap().alignments.len(), 2);
 }
 
 #[tokio::test]
-async fn termination_after_durable_intent_never_replays() {
+async fn stale_uncommitted_intent_is_discarded() {
     let h = Fake::new();
     setup(&h).await;
     next(&h);
-    h.0.lock().unwrap().hang_reset = true;
+    h.0.lock().unwrap().hang_set = true;
     let mut e = Engine::load(&h).await.unwrap();
     assert!(
         tokio::time::timeout(
             std::time::Duration::from_millis(10),
-            e.check("account-a", WEEK + 1000)
+            e.check("account-a", WEEK + 200000)
         )
         .await
         .is_err()
     );
     drop(e);
-    h.0.lock().unwrap().hang_reset = false;
+    h.0.lock().unwrap().hang_set = false;
     Engine::load(&h)
         .await
         .unwrap()
-        .drain(WEEK + 2000)
+        .drain(WEEK + 600000)
         .await
         .unwrap();
-    assert_eq!(h.0.lock().unwrap().resets, vec!["key-b"]);
-    assert!(matches!(
-        h.0.lock().unwrap().state.links["key-a"].pending,
-        Some(Pending::Unknown { .. })
-    ));
+    assert_eq!(h.0.lock().unwrap().alignments, Vec::<String>::new());
+    assert!(h.0.lock().unwrap().state.links["key-a"].pending.is_none());
 }
 #[tokio::test]
 async fn pause_resume_and_accounts_are_independent() {
@@ -300,17 +334,17 @@ async fn pause_resume_and_accounts_are_independent() {
     Engine::load(&h)
         .await
         .unwrap()
-        .check("account-a", WEEK + 1000)
+        .check("account-a", WEEK + 200000)
         .await
         .unwrap();
-    assert_eq!(h.0.lock().unwrap().resets, vec!["key-b"]);
+    assert_eq!(h.0.lock().unwrap().alignments, vec!["key-b"]);
     Engine::load(&h)
         .await
         .unwrap()
-        .action("key-a", "resume", false, WEEK + 2000)
+        .action("key-a", "resume", false, WEEK + 240000)
         .await
         .unwrap();
-    assert_eq!(h.0.lock().unwrap().resets, vec!["key-b"]);
+    assert_eq!(h.0.lock().unwrap().alignments, vec!["key-b"]);
     assert_eq!(
         h.0.lock().unwrap().state.links["key-c"].baseline.reset,
         WEEK
@@ -325,14 +359,14 @@ async fn missing_samples_keep_baseline_and_changed_identity_requires_confirmatio
     Engine::load(&h)
         .await
         .unwrap()
-        .check("account-a", WEEK + 1000)
+        .check("account-a", WEEK + 200000)
         .await
         .unwrap();
     assert_eq!(
         h.0.lock().unwrap().state.links["key-a"].baseline.reset,
         WEEK
     );
-    assert!(h.0.lock().unwrap().resets.is_empty());
+    assert!(h.0.lock().unwrap().alignments.is_empty());
     {
         let mut s = h.0.lock().unwrap();
         s.missing_window = false;
@@ -341,14 +375,14 @@ async fn missing_samples_keep_baseline_and_changed_identity_requires_confirmatio
     Engine::load(&h)
         .await
         .unwrap()
-        .check("account-a", WEEK + 2000)
+        .check("account-a", WEEK + 240000)
         .await
         .unwrap();
     assert!(matches!(
         h.0.lock().unwrap().state.links["key-a"].pending,
         Some(Pending::Changed { .. })
     ));
-    assert!(h.0.lock().unwrap().resets.is_empty());
+    assert!(h.0.lock().unwrap().alignments.is_empty());
 }
 #[tokio::test]
 async fn budget_failure_leaves_other_keys_progressing_and_retries_only_unclaimed_key() {
@@ -359,21 +393,21 @@ async fn budget_failure_leaves_other_keys_progressing_and_retries_only_unclaimed
     Engine::load(&h)
         .await
         .unwrap()
-        .check("account-a", WEEK + 1000)
+        .check("account-a", WEEK + 200000)
         .await
         .unwrap();
-    assert_eq!(h.0.lock().unwrap().resets, vec!["key-b"]);
+    assert_eq!(h.0.lock().unwrap().alignments, vec!["key-b"]);
     h.0.lock().unwrap().fail_budget = None;
     Engine::load(&h)
         .await
         .unwrap()
-        .drain(WEEK + 301000)
+        .drain(WEEK + 500000)
         .await
         .unwrap();
-    assert_eq!(h.0.lock().unwrap().resets, vec!["key-b", "key-a"]);
+    assert_eq!(h.0.lock().unwrap().alignments, vec!["key-b", "key-a"]);
 }
 #[tokio::test]
-async fn early_auto_is_enabled_by_default_and_unknown_retry_requires_acknowledgement() {
+async fn early_auto_by_default_and_unfinished_write_cannot_be_replaced() {
     let h = Fake::new();
     setup(&h).await;
     {
@@ -388,7 +422,7 @@ async fn early_auto_is_enabled_by_default_and_unknown_retry_requires_acknowledge
         .check("account-a", 2000000)
         .await
         .unwrap();
-    assert_eq!(h.0.lock().unwrap().resets.len(), 2);
+    assert_eq!(h.0.lock().unwrap().alignments.len(), 2);
     assert!(
         Engine::load(&h)
             .await
@@ -397,11 +431,11 @@ async fn early_auto_is_enabled_by_default_and_unknown_retry_requires_acknowledge
             .await
             .is_err()
     );
-    assert_eq!(h.0.lock().unwrap().resets.len(), 2);
+    assert_eq!(h.0.lock().unwrap().alignments.len(), 2);
 }
 
 #[tokio::test]
-async fn prolonged_outage_discards_queued_cycle_before_any_reset() {
+async fn prolonged_outage_discards_queued_window_before_writing() {
     let h = Fake::new();
     setup(&h).await;
     next(&h);
@@ -409,7 +443,7 @@ async fn prolonged_outage_discards_queued_cycle_before_any_reset() {
     Engine::load(&h)
         .await
         .unwrap()
-        .check("account-a", WEEK + 1000)
+        .check("account-a", WEEK + 200000)
         .await
         .unwrap();
     h.0.lock().unwrap().fail_budget = None;
@@ -419,20 +453,23 @@ async fn prolonged_outage_discards_queued_cycle_before_any_reset() {
         .drain(WEEK * 3)
         .await
         .unwrap();
-    assert_eq!(h.0.lock().unwrap().resets, vec!["key-b"]);
+    assert_eq!(h.0.lock().unwrap().alignments, vec!["key-b"]);
     assert!(h.0.lock().unwrap().state.links["key-a"].pending.is_none());
     {
         let mut s = h.0.lock().unwrap();
-        s.time = WEEK * 3;
+        s.time = WEEK * 3 + 200000;
         s.reset_at = WEEK * 4;
     }
     Engine::load(&h)
         .await
         .unwrap()
-        .check("account-a", WEEK * 3)
+        .check("account-a", WEEK * 3 + 200000)
         .await
         .unwrap();
-    assert_eq!(h.0.lock().unwrap().resets, vec!["key-b", "key-a", "key-b"]);
+    assert_eq!(
+        h.0.lock().unwrap().alignments,
+        vec!["key-b", "key-a", "key-b"]
+    );
     assert_eq!(
         h.0.lock().unwrap().state.links["key-a"].baseline.reset,
         WEEK * 4
@@ -449,7 +486,7 @@ async fn beta_state_and_pending_reset_survive_display_settings() {
     Engine::load(&h)
         .await
         .unwrap()
-        .check("account-a", WEEK + 1000)
+        .check("account-a", WEEK + 200000)
         .await
         .unwrap();
     let mut old = serde_json::to_value(&h.0.lock().unwrap().state).unwrap();
@@ -464,12 +501,12 @@ async fn beta_state_and_pending_reset_survive_display_settings() {
     let after = serde_json::to_value(&h.0.lock().unwrap().state).unwrap();
     assert_eq!(after["links"], old["links"]);
     assert_eq!(after["accounts"], old["accounts"]);
-    assert_eq!(h.0.lock().unwrap().resets.len(), 2);
+    assert_eq!(h.0.lock().unwrap().alignments.len(), 2);
     assert!(serde_json::from_value::<DisplayTimezone>(serde_json::json!("unsupported")).is_err());
 }
 
 #[tokio::test]
-async fn rolling_unused_window_resets_once_and_records_one_event_per_key() {
+async fn rolling_unused_window_aligns_once_when_fixed_and_records_one_event_per_key() {
     let h = Fake::new();
     setup(&h).await;
     let first = 2_000_000;
@@ -485,16 +522,7 @@ async fn rolling_unused_window_resets_once_and_records_one_event_per_key() {
         .check("account-a", first)
         .await
         .unwrap();
-    {
-        let mut s = h.0.lock().unwrap();
-        assert_eq!(s.resets, ["key-a", "key-b"]);
-        s.weekly_used.insert("key-a".into(), "7".into());
-    }
-    let first_event = h.0.lock().unwrap().state.links["key-a"]
-        .events
-        .back()
-        .unwrap()
-        .at;
+    assert!(h.0.lock().unwrap().alignments.is_empty());
     for i in 1..=12 {
         let t = first + i * 300_000;
         {
@@ -509,12 +537,10 @@ async fn rolling_unused_window_resets_once_and_records_one_event_per_key() {
             .await
             .unwrap();
         let s = h.0.lock().unwrap();
-        assert_eq!(s.resets, ["key-a", "key-b"], "poll {i}");
-        assert_eq!(s.weekly_used["key-a"], "7");
+        assert!(s.alignments.is_empty(), "poll {i}");
         for key in ["key-a", "key-b"] {
             let events = &s.state.links[key].events;
-            assert_eq!(events.iter().filter(|e| e.reason == "提前重置").count(), 1);
-            assert_eq!(events.back().unwrap().at, first_event);
+            assert_eq!(events.iter().filter(|e| e.reason == "提前重置").count(), 0);
             assert!(matches!(
                 s.state.links[key].phase,
                 key_reset_follow::model::Phase::Settling { .. }
@@ -534,7 +560,7 @@ async fn rolling_unused_window_resets_once_and_records_one_event_per_key() {
     }
     {
         let s = h.0.lock().unwrap();
-        assert_eq!(s.resets.len(), 2);
+        assert_eq!(s.alignments.len(), 2);
         assert_eq!(s.state.links["key-a"].baseline.reset, fixed_reset);
         assert!(matches!(
             s.state.links["key-a"].phase,
@@ -555,7 +581,7 @@ async fn rolling_unused_window_resets_once_and_records_one_event_per_key() {
         .await
         .unwrap();
     let s = h.0.lock().unwrap();
-    assert_eq!(s.resets.len(), 4);
+    assert_eq!(s.alignments.len(), 4);
     assert_eq!(
         s.state.links["key-a"]
             .events
@@ -602,19 +628,19 @@ async fn legacy_link_without_phase_waits_for_anchor_without_replaying_reset() {
             .unwrap();
     }
     let s = h.0.lock().unwrap();
-    assert_eq!(s.resets, ["key-a", "key-b"]);
+    assert!(s.alignments.is_empty());
     assert_eq!(
         s.state.links["key-a"]
             .events
             .iter()
             .filter(|e| e.reason == "提前重置")
             .count(),
-        1
+        0
     );
 }
 
 #[tokio::test]
-async fn small_forward_shifts_do_not_accumulate_into_a_second_reset() {
+async fn moving_candidate_never_claims_a_window() {
     let h = Fake::new();
     setup(&h).await;
     let first = 2_000_000;
@@ -644,7 +670,7 @@ async fn small_forward_shifts_do_not_accumulate_into_a_second_reset() {
             .await
             .unwrap();
         let s = h.0.lock().unwrap();
-        assert_eq!(s.resets.len(), 2, "poll {i}");
+        assert!(s.alignments.is_empty(), "poll {i}");
         assert!(matches!(
             s.state.links["key-a"].phase,
             key_reset_follow::model::Phase::Settling { .. }
@@ -706,6 +732,187 @@ async fn new_and_resumed_links_wait_for_a_floating_window_to_settle() {
             .unwrap();
     }
     let s = h.0.lock().unwrap();
-    assert!(s.resets.is_empty());
+    assert!(s.alignments.is_empty());
     assert!(s.state.links["key-a"].pending.is_none());
+}
+
+#[tokio::test]
+async fn exact_boundary_retains_new_consumption_and_recovers_either_lost_reply() {
+    for release in [false, true] {
+        let h = Fake::new();
+        setup(&h).await;
+        let start = WEEK + 345_678;
+        let now = start + 274_000;
+        {
+            let mut s = h.0.lock().unwrap();
+            s.time = now;
+            s.reset_at = start + WEEK;
+            s.charges = vec![
+                (start * 1000 - 1, 10),
+                (start * 1000, 2),
+                ((now - 1) * 1000, 5),
+                ((start + WEEK) * 1000, 100),
+            ];
+            s.lose_release = release;
+            s.lost_response = Some("key-a".into());
+        }
+        Engine::load(&h)
+            .await
+            .unwrap()
+            .check("account-a", now)
+            .await
+            .unwrap();
+        {
+            let mut s = h.0.lock().unwrap();
+            let w = s.windows.get_mut("key-a").unwrap();
+            assert_eq!(w.explicit, !release);
+            assert_eq!(w.used_usd, "7");
+            w.used_usd = "9".into();
+        }
+        for action in ["delete", "pause", "skip", "retry"] {
+            assert!(
+                Engine::load(&h)
+                    .await
+                    .unwrap()
+                    .action("key-a", action, true, now)
+                    .await
+                    .is_err()
+            );
+        }
+        Engine::load(&h)
+            .await
+            .unwrap()
+            .drain(now + 600_000)
+            .await
+            .unwrap();
+        let s = h.0.lock().unwrap();
+        let w = &s.windows["key-a"];
+        assert_eq!(w.used_usd, "9");
+        assert_eq!(w.starts_at_us, Some(start * 1000));
+        assert_eq!(w.ends_at_us, Some((start + WEEK) * 1000));
+        assert!(!w.explicit);
+        assert_eq!(s.writes.len(), 4);
+        assert!(s.state.links["key-a"].pending.is_none());
+        assert_eq!(
+            s.state.links["key-a"]
+                .events
+                .iter()
+                .filter(|e| e.reason == "正常换周")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn conflict_and_incomplete_history_never_override_another_window() {
+    let h = Fake::new();
+    setup(&h).await;
+    next(&h);
+    let mut other = h.window("key-b").await.unwrap();
+    other.explicit = true;
+    {
+        let mut s = h.0.lock().unwrap();
+        s.windows.insert("key-b".into(), other.clone());
+        s.history_missing = true;
+    }
+    Engine::load(&h)
+        .await
+        .unwrap()
+        .check("account-a", WEEK + 200000)
+        .await
+        .unwrap();
+    let s = h.0.lock().unwrap();
+    assert!(s.writes.is_empty());
+    assert_eq!(s.windows["key-b"], other);
+    assert!(
+        s.state
+            .links
+            .values()
+            .all(|l| matches!(l.pending, Some(Pending::Blocked { .. })))
+    );
+}
+
+#[tokio::test]
+async fn manual_change_between_writes_is_not_overwritten() {
+    let h = Fake::new();
+    setup(&h).await;
+    next(&h);
+    h.0.lock().unwrap().lost_response = Some("key-a".into());
+    Engine::load(&h)
+        .await
+        .unwrap()
+        .check("account-a", WEEK + 200000)
+        .await
+        .unwrap();
+    {
+        let mut s = h.0.lock().unwrap();
+        let w = s.windows.get_mut("key-a").unwrap();
+        w.revision += 1;
+        w.explicit = false;
+        w.used_usd = "13".into();
+    }
+    Engine::load(&h)
+        .await
+        .unwrap()
+        .drain(WEEK + 250000)
+        .await
+        .unwrap();
+    let s = h.0.lock().unwrap();
+    assert_eq!(s.windows["key-a"].used_usd, "13");
+    assert!(matches!(
+        s.state.links["key-a"].pending,
+        Some(Pending::Blocked { .. })
+    ));
+    assert_eq!(s.writes.len(), 3);
+}
+
+#[tokio::test]
+async fn legacy_unknown_and_queue_do_not_write_on_upgrade() {
+    let h = Fake::new();
+    setup(&h).await;
+    let mut state = serde_json::to_value(h.load().await.unwrap().0).unwrap();
+    let sample = state["links"]["key-a"]["baseline"].clone();
+    state["links"]["key-a"]["pending"] = serde_json::json!({"kind":"unknown","sample":sample,"reason":"正常换周","before":h.budget("key-a").await.unwrap(),"error":null});
+    state["links"]["key-b"]["pending"] =
+        serde_json::json!({"kind":"ready","sample":sample,"reason":"正常换周"});
+    h.0.lock().unwrap().state = serde_json::from_value(state).unwrap();
+    let mut e = Engine::load(&h).await.unwrap();
+    e.drain(1000000).await.unwrap();
+    assert!(e.action("key-a", "retry", false, 1000000).await.is_err());
+    assert!(matches!(
+        e.state.links["key-a"].pending,
+        Some(Pending::Unknown { .. })
+    ));
+    assert!(e.state.links["key-b"].pending.is_none());
+    assert!(h.0.lock().unwrap().writes.is_empty());
+}
+
+#[tokio::test]
+async fn manual_early_confirmation_waits_for_fixed_time_then_aligns_only_once() {
+    let h = Fake::new();
+    setup(&h).await;
+    let t = 2_500_000;
+    {
+        let mut s = h.0.lock().unwrap();
+        s.state.early_auto = false;
+        s.time = t;
+        s.reset_at = t + WEEK;
+    }
+    let mut e = Engine::load(&h).await.unwrap();
+    e.check("account-a", t).await.unwrap();
+    h.0.lock().unwrap().time = t + 1;
+    e.action("key-a", "confirm", false, t + 1).await.unwrap();
+    assert!(e.state.links["key-a"].pending.is_none());
+    assert!(h.0.lock().unwrap().writes.is_empty());
+    for i in 1..=3 {
+        h.0.lock().unwrap().time = t + i * 300_000;
+        e.check("account-a", t + i * 300_000).await.unwrap();
+    }
+    let s = h.0.lock().unwrap();
+    assert_eq!(s.alignments, ["key-a"]);
+    assert!(matches!(
+        s.state.links["key-b"].pending,
+        Some(Pending::Confirm { .. })
+    ));
 }
