@@ -42,15 +42,23 @@ const sample = (l: Link) => observation(l)?.sample || l.baseline
 const budget = (l: Link) => data.value?.budgets[l.key_id]
 const keyName = (l: Link) => data.value?.keys.find(k => k.id === l.key_id)?.name || 'Key 已删除'
 const date = (value: number | null | undefined, full = false) => displayDate(value, timezone.value, full)
-function status(l: Link): '监测中' | '等待确认' | '需处理' | '已暂停' {
+function status(l: Link) {
+  if (l.pending?.kind === 'window')
+    return '待恢复'
   if (l.paused)
     return '已暂停'
-  if (l.pending?.kind === 'unknown' || l.pending?.kind === 'ready' || (observation(l)?.failure_since != null && Date.now() - observation(l)!.failure_since! >= 3600000))
+  if (l.pending)
+    return ['confirm', 'changed'].includes(l.pending.kind) ? '等待确认' : '需处理'
+  const failure = observation(l)?.failure_since
+  if (failure != null && Date.now() - failure >= 3600000)
     return '需处理'
-  return ['confirm', 'changed'].includes(l.pending?.kind || '') ? '等待确认' : '监测中'
+  if (l.phase.kind === 'settling')
+    return '等待固定'
+  return budget(l)?.weekly_resets_at_ms === sample(l).reset && sample(l).reset > Date.now() ? '已对齐' : '等待对齐'
 }
-const tone = (l: Link) => ({ 监测中: 'success', 等待确认: 'warning', 需处理: 'danger', 已暂停: 'neutral' } as const)[status(l)]
-const needs = computed(() => rows.value.filter(l => ['等待确认', '需处理'].includes(status(l))))
+const tone = (l: Link) => ({ 已对齐: 'success', 等待对齐: 'neutral', 等待固定: 'neutral', 等待确认: 'warning', 待恢复: 'danger', 需处理: 'danger', 已暂停: 'neutral' } as const)[status(l)]
+const actionable = (l: Link) => ['等待确认', '待恢复', '需处理'].includes(status(l))
+const needs = computed(() => rows.value.filter(actionable))
 const keys = computed(() => (data.value?.keys || []).map(k => ({ value: k.id, label: k.name, disabled: !!data.value?.state.links[k.id], description: data.value?.state.links[k.id] ? `已关联 ${account(data.value.state.links[k.id])?.name || '账号'}` : undefined })))
 const accounts = computed(() => (data.value?.accounts || []).map(a => ({ value: a.account_id, label: a.name || a.email || a.account_id, description: (a.provider_id !== 'openai' || a.authentication_kind !== 'oauth') ? '仅支持 Codex 账号周窗口' : a.name !== a.email ? a.email || undefined : undefined, disabled: (a.provider_id !== 'openai' || a.authentication_kind !== 'oauth') })))
 function openSettings() {
@@ -173,13 +181,13 @@ onUnmounted(() => clearInterval(timer))
       <form class="settings-form" @submit.prevent="saveSettings">
         <section class="setting-row">
           <div>
-            <h3>提前重置时自动重置额度</h3>
-            <p>上游提前重置或者使用重置卡，识别后自动重置额度</p>
+            <h3>提前重置时自动对齐</h3>
+            <p>账号提前重置后，按新周期重新计算 Key 周用量</p>
             <p class="muted">
               关闭后需要手动确认；正常换周仍自动处理
             </p>
           </div>
-          <BaseSwitch v-model="draftEarly" label="提前重置时自动重置额度" :disabled="busy" />
+          <BaseSwitch v-model="draftEarly" label="提前重置时自动对齐" :disabled="busy" />
         </section>
         <section class="setting-row timezone-setting">
           <div>
@@ -239,7 +247,7 @@ onUnmounted(() => clearInterval(timer))
         </BaseButton>
       </div>
       <table v-else-if="data">
-        <thead><tr><th>Key / 关联账号</th><th>本周用量</th><th>账号使用情况</th><th>账号预计重置</th><th>状态</th><th><span class="sr-only">操作</span></th></tr></thead>
+        <thead><tr><th>Key / 关联账号</th><th>本周用量</th><th>账号使用情况</th><th>周重置时间</th><th>状态</th><th><span class="sr-only">操作</span></th></tr></thead>
         <tbody>
           <tr v-for="l in rows" :key="l.key_id">
             <td class="identity">
@@ -251,14 +259,14 @@ onUnmounted(() => clearInterval(timer))
             <td data-label="账号使用情况" class="numeric">
               {{ percent(sample(l).used) }}
             </td>
-            <td data-label="账号预计重置" class="reset-time">
-              <span :title="date(sample(l).reset, true)">{{ date(sample(l).reset) }}</span><small v-if="observation(l)?.error">最近检查失败</small><small v-else-if="sample(l).reset <= Date.now()">等待账号更新周期</small>
+            <td data-label="周重置时间" class="reset-time">
+              <span :title="date(sample(l).reset, true)">账号 {{ date(sample(l).reset) }}</span><small :title="date(budget(l)?.weekly_resets_at_ms, true)">Key {{ budget(l) ? date(budget(l)?.weekly_resets_at_ms) : '读取失败' }}</small><small v-if="observation(l)?.error">最近检查失败</small><small v-else-if="sample(l).reset <= Date.now()">等待账号更新周期</small>
             </td>
             <td data-label="状态">
               <div class="status">
                 <BaseTag :type="tone(l)" size="sm">
                   {{ status(l) }}
-                </BaseTag><BaseButton v-if="['等待确认', '需处理'].includes(status(l))" size="sm" :disabled="busy" @click="open('process', l)">
+                </BaseTag><BaseButton v-if="actionable(l)" size="sm" :disabled="busy" @click="open('process', l)">
                   处理
                 </BaseButton>
               </div>
@@ -284,7 +292,7 @@ onUnmounted(() => clearInterval(timer))
     <template v-if="modal === 'add'">
       <label class="field">Key<BaseSelect v-model="keyId" :options="keys" filterable placeholder="选择现有 Key" :disabled="busy" /></label>
       <p v-if="keyId && Number(data?.budgets[keyId]?.weekly_limit_usd) === 0" class="muted">
-        该 Key 未设周限额，清零无实际作用
+        该 Key 未设周限额，仍会按账号周期统计消费
       </p>
       <label class="field">额度来源账号<BaseSelect v-model="accountId" :options="accounts" filterable placeholder="选择账号名称或邮箱" :disabled="busy" /></label>
       <p v-if="previewBusy" role="status">
@@ -305,15 +313,22 @@ onUnmounted(() => clearInterval(timer))
       </p><p v-else>
         无法读取预算
       </p>
-      <dl><dt>Key 自身的周用量重置时间</dt><dd>{{ budget(link)?.weekly_resets_at_ms ? date(budget(link)!.weekly_resets_at_ms, true) : '尚未开启或已到期' }}</dd></dl><p class="muted">
-        由宿主独立计算，可能早于账号重置；这不是 Key 失效时间
+      <dl><dt>Key 周重置时间</dt><dd>{{ budget(link)?.weekly_resets_at_ms ? date(budget(link)!.weekly_resets_at_ms, true) : '尚未开启或已到期' }}</dd></dl>
+      <p v-if="status(link) === '等待固定'" class="muted">
+        账号的预计时间还在变化，{{ link.phase.reason ? '固定后对齐本周期' : '固定后建立基线，下次换周再对齐' }}
+      </p>
+      <p v-else-if="status(link) === '等待对齐'" class="muted">
+        下一次确认换周时对齐，当前用量不变
+      </p>
+      <p v-else-if="link.pending?.kind === 'window'" class="error">
+        请先恢复并交还周窗口，再暂停、删除关联或停用插件
       </p>
       <h4>最近事件</h4><p v-for="(event, index) in [...link.events].reverse()" :key="index" class="muted">
         {{ date(event.at) }} · {{ event.reason }}
       </p>
       <details>
         <summary>判定与诊断</summary><p>窗口 codex:604800s · 604800 秒</p><p>已确认周期结束 {{ date(link.baseline.reset, true) }}</p><p>最近样本 {{ date(sample(link).observed, true) }}</p><p v-if="link.pending">
-          待处理原因 {{ link.pending.reason }}
+          待处理原因 {{ link.pending.error || link.pending.reason }}
         </p><p v-if="link.pending?.before">
           重置前周用量 ${{ link.pending.before.weekly_used_usd }}
         </p><p v-if="budget(link)">
@@ -321,9 +336,9 @@ onUnmounted(() => clearInterval(timer))
         </p><p>{{ link.pending?.error || observation(link)?.error }}</p>
       </details>
       <h4>操作</h4><div class="tools">
-        <BaseButton :disabled="busy" @click="act(link.paused ? 'resume' : 'pause')">
+        <BaseButton :disabled="busy || link.pending?.kind === 'window'" @click="act(link.paused ? 'resume' : 'pause')">
           {{ link.paused ? '恢复并建立新基线' : '暂停关联' }}
-        </BaseButton><BaseButton variant="destructive" @click="modal = 'delete'; acknowledge = false">
+        </BaseButton><BaseButton variant="destructive" :disabled="busy || link.pending?.kind === 'window'" @click="modal = 'delete'; acknowledge = false">
           删除关联
         </BaseButton>
       </div>
@@ -332,13 +347,22 @@ onUnmounted(() => clearInterval(timer))
       <h3>{{ keyName(link) }}</h3><p class="muted">
         {{ accountName(link) }}
       </p>
-      <template v-if="link.pending?.kind === 'unknown'">
+      <template v-if="link.pending?.kind === 'window'">
+        <p>{{ link.pending.error || (link.pending.request?.window ? '设置周窗口的结果尚未确认' : '尚未确认 CPR 已接管周窗口') }}</p>
+        <p class="muted">
+          交还前请勿停用插件，否则到期后可能无法使用 Key。恢复只核对并继续原操作，不会清零
+        </p>
+      </template>
+      <p v-else-if="link.pending?.kind === 'blocked'">
+        {{ link.pending.error }}
+      </p>
+      <template v-else-if="link.pending?.kind === 'unknown'">
         <p>重置结果未知，已停止自动重试</p><p class="muted">
           保留现有用量并跳过会重新建立基线
         </p><BaseCheckbox v-model="acknowledge" label="我了解可能清掉期间新产生的消费" />
       </template>
       <template v-else-if="link.pending?.kind === 'changed'">
-        <p>目标窗口标识或时长发生变化，已停止自动清零</p>
+        <p>目标窗口标识或时长发生变化，已停止自动对齐</p>
         <p v-for="window in link.pending.windows" :key="window.key">
           {{ window.key }} · {{ window.window_seconds }} 秒 · {{ date(window.reset_at_ms, true) }}
         </p>
@@ -347,33 +371,36 @@ onUnmounted(() => clearInterval(timer))
         </p>
       </template>
       <template v-else-if="link.pending?.kind === 'confirm'">
-        <p>{{ link.pending.reason === 'early' ? '账号提前进入新周期，自动清零开关已关闭' : '周期边界变化无法解释，需要你确认' }}</p><dl><dt>原边界</dt><dd>{{ date(link.baseline.reset, true) }}</dd><dt>新边界</dt><dd>{{ date(link.pending.sample.reset, true) }}</dd><dt>推算的新窗口起点</dt><dd>{{ date(link.pending.sample.reset - 604800000, true) }}</dd></dl><p class="muted">
-          确认后会清零当前周用量，此操作无法撤销
+        <p>{{ link.pending.reason === 'early' ? '账号提前进入新周期，自动对齐开关已关闭' : '周期边界变化无法解释，需要你确认' }}</p><dl><dt>原边界</dt><dd>{{ date(link.baseline.reset, true) }}</dd><dt>新边界</dt><dd>{{ date(link.pending.sample.reset, true) }}</dd><dt>推算的新窗口起点</dt><dd>{{ date(link.pending.sample.reset - 604800000, true) }}</dd></dl><p class="muted">
+          确认后按新周期统计用量，保留新周期内的消费
         </p>
       </template>
       <p v-else>
-        {{ observation(link)?.error || '读取预算失败，尚未调用清零' }}
+        {{ observation(link)?.error || '等待重新检查账号或读取周窗口，尚未修改预算' }}
       </p>
     </template>
     <template v-else-if="modal === 'delete'">
       <p>仅删除本插件的关联记录，不撤销已执行的重置</p><BaseCheckbox v-model="acknowledge" label="确认删除此关联" />
     </template>
     <template #footer>
-      <span v-if="modal === 'add'" class="muted">仅建立基线，不清零</span><BaseButton :disabled="busy" @click="modal = ''">
+      <span v-if="modal === 'add'" class="muted">只记录本周时间，下次换周再对齐</span><BaseButton :disabled="busy" @click="modal = ''">
         {{ modal === 'detail' ? '关闭' : '取消' }}
       </BaseButton>
       <BaseButton v-if="modal === 'add'" variant="primary" :loading="busy" :disabled="!keyId || !preview || previewBusy" @click="act('add', { key_id: keyId, account_id: accountId })">
         添加
       </BaseButton>
       <template v-if="modal === 'process' && link?.pending">
-        <BaseButton :disabled="busy" @click="act('skip')">
+        <BaseButton v-if="link.pending.kind === 'window'" variant="primary" :loading="busy" @click="act('recover')">
+          恢复并交还
+        </BaseButton>
+        <BaseButton v-else :disabled="busy" @click="act('skip')">
           {{ link.pending.kind === 'unknown' ? '保留现有用量并跳过' : '忽略并更新基线' }}
         </BaseButton>
         <BaseButton v-if="link.pending.kind === 'unknown'" variant="destructive" :disabled="!acknowledge || busy" @click="act('retry')">
           再清零一次
         </BaseButton>
         <BaseButton v-if="['confirm', 'changed'].includes(link.pending.kind)" variant="primary" :loading="busy" @click="act('confirm')">
-          确认并清零
+          确认并对齐
         </BaseButton>
       </template>
       <BaseButton v-if="modal === 'process' && !link?.pending" :loading="busy" @click="act('check')">

@@ -1,5 +1,5 @@
 use crate::cycle::{Decision, Sample};
-use gateway_plugin_sdk::call::key_budgets::KeyBudget;
+use gateway_plugin_sdk::call::key_budgets::{KeyBudget, SetKeyBudgetWindowRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -18,7 +18,21 @@ pub enum Pending {
         sample: Sample,
         reason: Decision,
     },
+    // v0.1.16 的排队记录没有窗口操作意图，必须重新采样。
     Ready {
+        sample: Sample,
+        reason: String,
+    },
+    Window {
+        sample: Sample,
+        reason: String,
+        request: SetKeyBudgetWindowRequest,
+        error: Option<String>,
+    },
+    Blocked {
+        error: String,
+    },
+    Queued {
         sample: Sample,
         reason: String,
     },
@@ -46,11 +60,18 @@ pub struct Link {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Phase {
     Tracking,
-    Settling { candidate: Option<Sample> },
+    Settling {
+        candidate: Option<Sample>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
 }
 impl Default for Phase {
     fn default() -> Self {
-        Self::Settling { candidate: None }
+        Self::Settling {
+            candidate: None,
+            reason: None,
+        }
     }
 }
 impl Link {

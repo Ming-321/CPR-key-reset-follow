@@ -14,6 +14,8 @@ export function displayDate(value: number | null | undefined, timezone: string, 
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
+    second: '2-digit',
+    ...(full && value % 1000 ? { fractionalSecondDigits: 3 } as const : {}),
     hourCycle: 'h23',
   }).format(value)
   return full ? `${formatted}（${timezoneOffset(timezone, value)}）` : formatted

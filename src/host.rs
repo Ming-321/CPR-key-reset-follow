@@ -4,7 +4,10 @@ use gateway_plugin_sdk::{
     call::{
         data::{QuotaFacts, QuotaFactsQuery},
         host::{StateGetRequest, StateGetResult, StatePutRequest, StatePutResult},
-        key_budgets::{BudgetPeriod, GetKeyBudgetRequest, KeyBudget, ResetKeyBudgetRequest},
+        key_budgets::{
+            BudgetPeriod, GetKeyBudgetRequest, GetKeyBudgetWindowRequest, KeyBudget,
+            KeyBudgetWindow, ResetKeyBudgetRequest, SetKeyBudgetWindowRequest, WindowPeriod,
+        },
     },
     client::{HostClient, SessionError},
 };
@@ -25,6 +28,14 @@ pub trait Host: Sync {
         account: &str,
     ) -> impl Future<Output = Result<QuotaFacts, PluginFault>> + Send;
     fn budget(&self, key: &str) -> impl Future<Output = Result<KeyBudget, PluginFault>> + Send;
+    fn window(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<KeyBudgetWindow, PluginFault>> + Send;
+    fn write_window(
+        &self,
+        request: SetKeyBudgetWindowRequest,
+    ) -> impl Future<Output = Result<u64, PluginFault>> + Send;
     fn reset(&self, key: &str) -> impl Future<Output = Result<(), PluginFault>> + Send;
 }
 pub struct SdkHost(pub HostClient);
@@ -87,6 +98,17 @@ impl Host for SdkHost {
                 client_key_id: key.into(),
             })
             .await
+    }
+    async fn window(&self, key: &str) -> Result<KeyBudgetWindow, PluginFault> {
+        self.0
+            .get_key_budget_window(GetKeyBudgetWindowRequest {
+                client_key_id: key.into(),
+                period: WindowPeriod::Weekly,
+            })
+            .await
+    }
+    async fn write_window(&self, request: SetKeyBudgetWindowRequest) -> Result<u64, PluginFault> {
+        Ok(self.0.set_key_budget_window(request).await?.revision)
     }
     async fn reset(&self, key: &str) -> Result<(), PluginFault> {
         self.0
