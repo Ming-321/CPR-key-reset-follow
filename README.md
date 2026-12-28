@@ -8,12 +8,12 @@
 
 ## 安装与更新
 
-- **CPR v3.70.0**：使用插件 v0.2.0，Linux x86_64 或 ARM64。宿主版本声明为 `>=3.70.0, <4.0.0`，实际还须支持 RPC v9、management v2 和 maintenance v1。
+- **CPR v3.70.0**：使用插件 v0.2.0-beta.1，Linux x86_64 或 ARM64。宿主版本声明为 `>=3.70.0, <4.0.0`，实际还须支持 RPC v9、management v2 和 maintenance v1。
 - **CPR v3.69.0**：留在 [v0.1.16](https://github.com/Ming-321/CPR-key-reset-follow/releases/tag/v0.1.16)。先按[宿主升级说明](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.70.0)处理宿主，再切换插件版本。新旧插件的通信协议不通用。
 
-首次安装：在「插件管理 → 安装插件 → GitHub」输入 `Ming-321/CPR-key-reset-follow`，选择与服务器架构对应的正式版安装包。也可从 [Releases](https://github.com/Ming-321/CPR-key-reset-follow/releases) 下载并核对同名校验文件后上传。
+首次安装：在「插件管理 → 安装插件 → GitHub」输入 `Ming-321/CPR-key-reset-follow`，在「版本标签」填写 `v0.2.0-beta.1` 并勾选「允许查询预发行版」，选择与服务器架构对应的安装包。也可从 [Releases](https://github.com/Ming-321/CPR-key-reset-follow/releases) 下载并核对同名校验文件后上传。
 
-已有插件：从**原插件详情**更新或切换版本，勿卸载重装。核对关联、设置、暂停及待处理状态。升级不重算本周用量，已有正常关联从下一次确认换周开始对齐。
+已有插件：从**原插件详情 → 手动安装版本 → GitHub** 指定上述标签并允许查询预发行版，勿卸载重装。核对关联、设置、暂停及待处理状态。升级不重算本周用量，已有正常关联从下一次确认换周开始对齐。
 
 ## 关联和检查
 

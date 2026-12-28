@@ -3,7 +3,7 @@
   "publisher": "ming321",
   "name": "key-reset-follow",
   "displayName": "Key 周额度跟随账号重置",
-  "version": "0.2.0",
+  "version": "0.2.0-beta.1",
   "description": "按账号周额度的实际重置时间对齐 Key 周预算",
   "license": "Apache-2.0",
   "engines": {"codex-proxy-rs": ">=3.70.0, <4.0.0"},
